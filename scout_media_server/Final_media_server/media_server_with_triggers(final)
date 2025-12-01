@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+
+import os
+import time
+import subprocess
+from pathlib import Path
+import yaml
+import psycopg2
+import pandas as pd
+import xml.etree.ElementTree as ET
+import select
+import json
+
+# ==============================================================
+#     GLOBAL LOGGER — Size-based rotation
+# ==============================================================
+
+import logging
+from logging.handlers import RotatingFileHandler
+
+logger = logging.getLogger("CameraLogger")
+logger.setLevel(logging.INFO)
+
+handler = RotatingFileHandler(
+    "media_server_log.log",          # log filename
+    maxBytes=5*1024*1024,  # 5 MB
+    backupCount=5          # keep last 5 logs
+)
+
+formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(message)s"
+)
+handler.setFormatter(formatter)
+
+logger.addHandler(handler)
+
+# Example usage
+logger.info("Camera process started")
+logger.error("Camera 01: RTSP connection failed")
+
+
+# ==============================================================
+#     XML Config Loader
+# ==============================================================
+
+def load_xml_config(path="config.xml"):
+    tree = ET.parse(path)
+    root = tree.getroot()
+
+    cfg = {
+        "media_server": {
+            "directory": root.findtext("media_server/directory"),
+            "executable": root.findtext("media_server/executable"),
+            "server_ip": root.findtext("media_server/server_ip"),
+            "rtsp_port": int(root.findtext("media_server/rtsp_port")),
+            "output_trigger_file": root.findtext("media_server/output_trigger_file")
+        },
+        "database": {
+            "host": root.findtext("database/host"),
+            "port": int(root.findtext("database/port")),
+            "user": root.findtext("database/user"),
+            "password": root.findtext("database/password"),
+            "dbname": root.findtext("database/dbname")
+        }
+    }
+
+    logger.info("XML configuration loaded successfully.")
+    return cfg
+
+
+# ==============================================================
+#     CLASS: Database Handler
+# ==============================================================
+
+class CameraDatabase:
+
+    def __init__(self, pg_params):
+        self.pg_params = pg_params
+
+    def fetch_cameras(self):
+        try:
+            conn = psycopg2.connect(**self.pg_params)
+            cur = conn.cursor()
+
+            cur.execute("""
+                SELECT
+                    settings_camera_id,
+                    camera_ip,
+                    user_name,
+                    password,
+                    rtsp_port,
+                    channel
+                FROM public.settings_camera;
+            """)
+
+            rows = cur.fetchall()
+            cols = [c.name for c in cur.description]
+
+            cur.close()
+            conn.close()
+
+            logger.info(f"Fetched {len(rows)} cameras from PostgreSQL.")
+            return [dict(zip(cols, r)) for r in rows], None
+
+        except Exception as e:
+            logger.error(f"PostgreSQL error: {e}")
+            return None, str(e)
+
+
+# ==============================================================
+#     CLASS: MediaMTX YAML Generator
+# ==============================================================
+
+class MediaMTXYamlBuilder:
+
+    def __init__(self, media_server_ip="192.168.0.37"):
+        self.media_server_ip = media_server_ip
+
+    def create_yaml(self, cameras, output_path):
+
+        cfg = {
+            "logLevel": "info",
+            "rtsp": True,
+            "rtspAddress": ":8554",
+            "paths": {}
+        }
+
+        for cam in cameras:
+            name = cam["settings_camera_id"]
+            ip = cam["camera_ip"]
+            username = cam["user_name"]
+            password = cam["password"]
+            port = cam["rtsp_port"]
+            channel = cam["channel"]
+
+            rtsp_url = f"rtsp://{username}:{password}@{ip}:{port}/{channel}"
+
+            cfg["paths"][name] = {"source": rtsp_url}
+
+        with open(output_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, sort_keys=False)
+
+        logger.info(f"YAML file created at {output_path}")
+        return cfg
+
+
+# ==============================================================
+#     CLASS: RTSP Printer
+# ==============================================================
+
+class RtspPrinter:
+
+    def __init__(self, server_ip="192.168.0.37", rtsp_port=8554, output_file="trigger_file.txt"):
+        self.server_ip = server_ip
+        self.rtsp_port = rtsp_port
+        self.output_file = output_file
+
+    def print_urls(self, cfg):
+        rows = []
+        lines = []
+
+        for name in cfg["paths"].keys():
+            mediamtx_rtsp = f"rtsp://{self.server_ip}:{self.rtsp_port}/{name}"
+
+            rows.append({
+                "camera": name,
+                "media_server_rtsp": mediamtx_rtsp
+            })
+
+            lines.append(mediamtx_rtsp)
+
+        df = pd.DataFrame(rows)
+        print(df.to_string(index=False))
+
+        with open(self.output_file, "w") as f:
+            f.write("\n".join(lines))
+
+        logger.info(f"RTSP URLs printed and saved to {self.output_file}")
+        print(f"\n✔ All RTSP URLs saved to: {self.output_file}\n")
+
+
+# ==============================================================
+#     CLASS: MediaMTX Runner
+# ==============================================================
+
+class MediaMTXRunner:
+
+    def __init__(self, mediamtx_exe, media_server_dir):
+        self.mediamtx_exe = mediamtx_exe
+        self.media_server_dir = media_server_dir
+
+    def restart_mediamtx(self):
+        logger.info("Restarting MediaMTX...")
+
+        # Kill existing MediaMTX if running
+        os.system("taskkill /IM mediamtx.exe /F >nul 2>&1")
+
+        # Restart
+        command = (
+            f'start "" cmd /k "{self.mediamtx_exe} {self.media_server_dir}\\mediamtx.yml '
+            f'& echo. & echo MediaMTX exited... & pause"'
+        )
+
+        subprocess.Popen(command, shell=True)
+        logger.info("MediaMTX restarted successfully.")
+
+
+# ==============================================================
+#     CONTROLLER CLASS — MAIN LOGIC
+# ==============================================================
+
+class MediaServerController:
+
+    def __init__(self, media_server_dir, mediamtx_exe, pg_params):
+        self.media_server_dir = media_server_dir
+        self.config_path = Path(media_server_dir) / "mediamtx.yml"
+
+        self.db = CameraDatabase(pg_params)
+        self.yaml_builder = MediaMTXYamlBuilder()
+        self.printer = RtspPrinter()
+        self.runner = MediaMTXRunner(mediamtx_exe, media_server_dir)
+
+    def refresh(self):
+        """Regenerate YAML + Restart MediaMTX + Log event"""
+        cameras, err = self.db.fetch_cameras()
+
+        if cameras is None:
+            logger.error(f"DB fetch error: {err}")
+            return
+
+        cfg = self.yaml_builder.create_yaml(cameras, self.config_path)
+        self.printer.print_urls(cfg)
+        self.runner.restart_mediamtx()
+
+        logger.info("Media server refreshed due to DB trigger event.")
+
+    def listen_for_db_changes(self, pg_params):
+        """Listen for NOTIFY events from PostgreSQL"""
+
+        conn = psycopg2.connect(**pg_params)
+        conn.set_isolation_level(psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT)
+
+        cur = conn.cursor()
+        cur.execute("LISTEN camera_changes;")
+        logger.info("Listening for PostgreSQL camera changes...")
+
+        while True:
+            if select.select([conn], [], [], 5) == ([], [], []):
+                continue
+
+            conn.poll()
+
+            while conn.notifies:
+                notify = conn.notifies.pop(0)
+                data = json.loads(notify.payload)
+
+                logger.info(f"Database change detected: {data}")
+
+                print("\n🔄 Change detected in settings_camera → Updating MediaMTX\n")
+                self.refresh()
+
+
+# ==============================================================
+#     MAIN EXECUTION
+# ==============================================================
+
+if __name__ == "__main__":
+
+    config = load_xml_config("config.xml")
+
+    media_server_dir = config["media_server"]["directory"]
+    mediamtx_exe = config["media_server"]["executable"]
+
+    RtspPrinter.server_ip = config["media_server"]["server_ip"]
+    RtspPrinter.rtsp_port = config["media_server"]["rtsp_port"]
+    RtspPrinter.output_file = config["media_server"]["output_trigger_file"]
+
+    pg_params = config["database"]
+
+    logger.info("MediaServerController starting...")
+
+    controller = MediaServerController(media_server_dir, mediamtx_exe, pg_params)
+
+    # Run once at start
+    controller.refresh()
+
+    # Then listen for DB changes forever
+    controller.listen_for_db_changes(pg_params)

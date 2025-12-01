@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+
+import os
+import time
+import subprocess
+from pathlib import Path
+import yaml
+import psycopg2
+import pandas as pd
+
+
+# ==============================================================
+#     CLASS: Database Handler
+# ==============================================================
+
+class CameraDatabase:
+
+    def __init__(self, pg_params):
+        self.pg_params = pg_params
+
+    def fetch_cameras(self):
+        try:
+            conn = psycopg2.connect(**self.pg_params)
+            cur = conn.cursor()
+
+            cur.execute("""
+                SELECT
+                    settings_camera_id,
+                    camera_ip,
+                    user_name,
+                    password,
+                    rtsp_port,
+                    channel
+                FROM public.settings_camera;
+            """)
+
+            rows = cur.fetchall()
+            cols = [c.name for c in cur.description]
+
+            cur.close()
+            conn.close()
+
+            return [dict(zip(cols, r)) for r in rows], None
+
+        except Exception as e:
+            return None, str(e)
+
+
+
+# ==============================================================
+#     CLASS: MediaMTX YAML Generator
+# ==============================================================
+
+class MediaMTXYamlBuilder:
+
+    def __init__(self, media_server_ip="192.168.0.37"):
+        self.media_server_ip = media_server_ip
+
+    def create_yaml(self, cameras, output_path):
+
+        cfg = {
+            "logLevel": "info",
+            "rtsp": True,
+            "rtspAddress": ":8554",
+            "paths": {}
+        }
+
+        for cam in cameras:
+            name = cam["settings_camera_id"]
+            ip = cam["camera_ip"]
+            username = cam["user_name"]
+            password = cam["password"]
+            port = cam["rtsp_port"]
+            channel = cam["channel"]
+
+            # KEEP ORIGINAL CAMERA URL (with username/password)
+            rtsp_url = f"rtsp://{username}:{password}@{ip}:{port}/{channel}"
+
+            cfg["paths"][name] = {"source": rtsp_url}
+
+        with open(output_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, sort_keys=False)
+
+        return cfg
+
+
+
+# ==============================================================
+#     CLASS: URL Printer
+# ==============================================================
+
+class RtspPrinter:
+
+    def __init__(self, server_ip="192.168.0.37", rtsp_port=8554):
+        self.server_ip = server_ip
+        self.rtsp_port = rtsp_port
+
+    def print_urls(self, cfg):
+        rows = []
+
+        for name in cfg["paths"].keys():
+            mediamtx_rtsp = f"rtsp://{self.server_ip}:{self.rtsp_port}/{name}"
+
+            rows.append({
+                "camera": name,
+                "media_server_rtsp": mediamtx_rtsp
+            })
+
+        df = pd.DataFrame(rows)
+        print(df.to_string(index=False))
+
+
+
+# ==============================================================
+#     CLASS: MediaMTX Runner
+# ==============================================================
+
+class MediaMTXRunner:
+
+    def __init__(self, mediamtx_exe, media_server_dir):
+        self.mediamtx_exe = mediamtx_exe
+        self.media_server_dir = media_server_dir
+
+    def open_mediamtx_in_cmd(self):
+        command = (
+            f'start "" cmd /k "{self.mediamtx_exe} {self.media_server_dir}\\mediamtx.yml '
+            f'& echo. & echo MediaMTX exited... & pause"'
+        )
+        subprocess.Popen(command, shell=True)
+        print("\n✔ MediaMTX started in a separate CMD window.\n")
+
+
+
+# ==============================================================
+#     CONTROLLER CLASS — MAIN LOGIC
+# ==============================================================
+
+class MediaServerController:
+
+    def __init__(self, media_server_dir, mediamtx_exe, pg_params):
+        self.media_server_dir = media_server_dir
+        self.config_path = Path(media_server_dir) / "mediamtx.yml"
+
+        self.db = CameraDatabase(pg_params)
+        self.yaml_builder = MediaMTXYamlBuilder()
+        self.printer = RtspPrinter()
+        self.runner = MediaMTXRunner(mediamtx_exe, media_server_dir)
+
+    def run(self):
+        cameras, err = self.db.fetch_cameras()
+
+        if cameras is None:
+            print("\n❌ ERROR reading PostgreSQL →", err)
+            return
+
+        if len(cameras) == 0:
+            print("\n❌ No cameras found in DB")
+            return
+
+        cfg = self.yaml_builder.create_yaml(cameras, self.config_path)
+
+        print("\n✔ YAML generated at:", self.config_path)
+        print("\nGenerated RTSP URLs:\n")
+        self.printer.print_urls(cfg)
+
+        self.runner.open_mediamtx_in_cmd()
+
+
+class RtspPrinter:
+
+    def __init__(self, server_ip="192.168.0.37", rtsp_port=8554, output_file="trigger_file.txt"):
+        self.server_ip = server_ip
+        self.rtsp_port = rtsp_port
+        self.output_file = output_file
+
+    def print_urls(self, cfg):
+        rows = []
+        lines = []
+
+        for name in cfg["paths"].keys():
+            mediamtx_rtsp = f"rtsp://{self.server_ip}:{self.rtsp_port}/{name}"
+
+            rows.append({
+                "camera": name,
+                "media_server_rtsp": mediamtx_rtsp
+            })
+
+            # collect for writing into file
+            lines.append(mediamtx_rtsp)
+
+        # print table
+        df = pd.DataFrame(rows)
+        print(df.to_string(index=False))
+
+        # write to text file
+        with open(self.output_file, "w") as f:
+            f.write("\n".join(lines))
+
+        print(f"\n✔ All RTSP URLs saved to: {self.output_file}\n")
+
+
+# ==============================================================
+#     MAIN ENTRY POINT
+# ==============================================================
+
+if __name__ == "__main__":
+
+    media_server_dir = r"C:\Users\Dell\OneDrive\Desktop\Elansol_tech\media_server_psql"
+    mediamtx_exe = r"C:\Users\Dell\OneDrive\Desktop\Elansol_tech\media_server_psql\mediamtx.exe"
+
+    pg_params = {
+        "host": "localhost",
+        "port": 5432,
+        "user": "postgres",
+        "password": "asdfgf098",
+        "dbname": "scout"
+    }
+
+    controller = MediaServerController(media_server_dir, mediamtx_exe, pg_params)
+    controller.run()

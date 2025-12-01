@@ -1,0 +1,10 @@
+logLevel: info
+rtsp: true
+rtspAddress: :8554
+paths:
+  cam001:
+    source: rtsp://admin:Elansol@2020@192.168.0.92:554/Streaming/Channels/101
+  cam002:
+    source: rtsp://admin:Elansol@2020@192.168.0.92:554/Streaming/Channels/101
+  cam003:
+    source: rtsp://admin:Elansol@2020@192.168.0.91:554/Streaming/Channels/101

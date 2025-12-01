@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+
+    <media_server>
+        <directory>C:/Users/Dell/OneDrive/Desktop/Elansol_tech/media_server_psql</directory>
+        <executable>C:/Users/Dell/OneDrive/Desktop/Elansol_tech/media_server_psql/mediamtx.exe</executable>
+        <server_ip>192.168.0.37</server_ip>
+        <rtsp_port>8554</rtsp_port>
+        <output_trigger_file>trigger_file.txt</output_trigger_file>
+    </media_server>
+
+    <database>
+        <host>localhost</host>
+        <port>5432</port>
+        <user>postgres</user>
+        <password>asdfgf098</password>
+        <dbname>scout</dbname>
+    </database>
+
+</configuration>
